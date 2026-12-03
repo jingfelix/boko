@@ -187,6 +187,11 @@ impl Book {
         self.backend.source_id(id)
     }
 
+    /// Archive path of the source's own navigation document, if any.
+    pub fn nav_document(&self) -> Option<&str> {
+        self.backend.nav_document()
+    }
+
     /// Load raw chapter bytes.
     pub fn load_raw(&self, id: ChapterId) -> crate::Result<Vec<u8>> {
         self.backend.load_raw(id)

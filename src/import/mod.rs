@@ -123,6 +123,16 @@ pub trait Importer: Send + Sync {
     /// Load an asset by archive entry name.
     fn load_asset(&self, path: &str) -> crate::Result<Vec<u8>>;
 
+    /// Archive entry name of the source's own navigation document (the EPUB 3
+    /// manifest item with `properties="nav"`), if it declares one.
+    ///
+    /// Exporters regenerate navigation from [`toc`](Self::toc) and
+    /// [`landmarks`](Self::landmarks), so they use this to leave the stale
+    /// original out instead of re-bundling it as an ordinary asset.
+    fn nav_document(&self) -> Option<&str> {
+        None
+    }
+
     /// Load and parse a stylesheet, optionally using a cache.
     ///
     /// The default implementation loads the asset bytes and parses CSS.

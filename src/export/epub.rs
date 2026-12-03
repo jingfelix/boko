@@ -141,6 +141,17 @@ impl EpubExporter {
             .map(|entry| output_path(book.source_id(entry.id).unwrap_or("unknown.xhtml")))
             .collect();
 
+        // The source's own nav document is regenerated below from the parsed
+        // TOC. Re-bundling the original as an ordinary asset would leave a
+        // stale copy behind on every EPUB->EPUB pass, and that copy can then
+        // collide with the generated nav (duplicate ZIP entry).
+        let source_nav = book.nav_document();
+        let skip_asset = |asset_path: &str, zip_path: &str| {
+            is_source_packaging(asset_path)
+                || chapter_paths.contains(zip_path)
+                || source_nav == Some(asset_path)
+        };
+
         // Add chapters to manifest (written at their original source paths)
         for (i, entry) in spine.iter().enumerate() {
             let source_path = book.source_id(entry.id).unwrap_or("unknown.xhtml");
@@ -160,12 +171,10 @@ impl EpubExporter {
         // and shipping the stale originals bloats the book and confuses
         // validators.
         for (i, asset_path) in assets.iter().enumerate() {
-            if is_source_packaging(asset_path) {
-                continue;
-            }
             let href = output_path(asset_path);
-            // Skip spine documents already emitted as chapters (see above).
-            if chapter_paths.contains(&href) {
+            // Skip packaging, spine documents already emitted as chapters,
+            // and the source nav (see above).
+            if skip_asset(asset_path, &href) {
                 continue;
             }
             let media_type = asset_media_type(book, asset_path);
@@ -183,15 +192,27 @@ impl EpubExporter {
         mark_cover_image(&mut manifest_items, output_cover.as_deref());
 
         // EPUB 3 requires exactly one manifest item with the `nav` property;
-        // synthesize a nav document (at a path no source file occupies).
-        let nav_zip_path = if manifest_items.iter().any(|m| m.href == "OEBPS/nav.xhtml") {
-            "OEBPS/boko-nav.xhtml"
-        } else {
-            "OEBPS/nav.xhtml"
-        };
+        // synthesize a nav document at a path no other item occupies. Reuse
+        // the source nav's path when it sits directly under OEBPS/ (the
+        // generated hrefs are relative to it), so links to the TOC page keep
+        // working and repeated round trips stay stable.
+        let nav_zip_path = source_nav
+            .map(&output_path)
+            .filter(|path| {
+                path.strip_prefix("OEBPS/")
+                    .is_some_and(|name| !name.contains('/'))
+            })
+            .into_iter()
+            .chain([
+                "OEBPS/nav.xhtml".to_string(),
+                "OEBPS/boko-nav.xhtml".to_string(),
+            ])
+            .chain((2..).map(|n| format!("OEBPS/boko-nav-{n}.xhtml")))
+            .find(|path| !manifest_items.iter().any(|m| &m.href == path))
+            .expect("the candidate nav paths are unbounded");
         manifest_items.push(ManifestItem {
             id: "nav".to_string(),
-            href: nav_zip_path.to_string(),
+            href: nav_zip_path.clone(),
             media_type: "application/xhtml+xml",
             properties: Some("nav"),
         });
@@ -222,7 +243,7 @@ impl EpubExporter {
 
         // 5b. Write the EPUB 3 nav document
         let nav = generate_nav(&book.metadata().title, &toc);
-        zip.start_file(nav_zip_path, deflated).map_err(io_error)?;
+        zip.start_file(&nav_zip_path, deflated).map_err(io_error)?;
         zip.write_all(nav.as_bytes())?;
 
         // 6. Write chapters
@@ -239,13 +260,10 @@ impl EpubExporter {
         }
 
         // 7. Write assets (skipping spine documents already written as
-        // chapters and the source's packaging files).
+        // chapters, the source's packaging files, and its nav document).
         for asset_path in assets {
-            if is_source_packaging(asset_path) {
-                continue;
-            }
             let zip_path = output_path(asset_path);
-            if chapter_paths.contains(&zip_path) {
+            if skip_asset(asset_path, &zip_path) {
                 continue;
             }
             let content = book.load_asset(asset_path)?;

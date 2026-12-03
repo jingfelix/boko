@@ -53,6 +53,9 @@ pub struct EpubImporter {
     /// All asset paths in the ZIP (archive entry names, forward slashes).
     assets: Vec<String>,
 
+    /// Archive path of the EPUB 3 nav document declared in the OPF, if any.
+    nav_path: Option<String>,
+
     /// Cached parsed stylesheets. Behind a lock so parallel chapter
     /// compilation ([`Importer::load_chapters`]) can share it through `&self`.
     css_cache: RwLock<HashMap<String, Arc<Stylesheet>>>,
@@ -121,6 +124,10 @@ impl Importer for EpubImporter {
 
     fn list_assets(&self) -> &[String] {
         &self.assets
+    }
+
+    fn nav_document(&self) -> Option<&str> {
+        self.nav_path.as_deref()
     }
 
     fn load_asset(&self, path: &str) -> crate::Result<Vec<u8>> {
@@ -255,9 +262,12 @@ impl EpubImporter {
 
         // Load the EPUB 3 nav document once, if declared: it serves both the
         // TOC fallback (step 5) and landmarks (step 6).
-        let nav_str: Option<String> = opf.nav_href.as_ref().and_then(|nav_href| {
-            let nav_path = crate::import::resolve_relative_path(&opf_path, nav_href);
-            read_entry(&source, &zip_index, &nav_path)
+        let nav_path = opf
+            .nav_href
+            .as_ref()
+            .map(|nav_href| crate::import::resolve_relative_path(&opf_path, nav_href));
+        let nav_str: Option<String> = nav_path.as_ref().and_then(|nav_path| {
+            read_entry(&source, &zip_index, nav_path)
                 .ok()
                 .map(|nav_bytes| {
                     let hint_encoding = crate::util::extract_xml_encoding(&nav_bytes);
@@ -347,6 +357,7 @@ impl EpubImporter {
             spine,
             spine_paths,
             assets,
+            nav_path,
             path_to_chapter,
             anchor_map: RwLock::new(HashMap::new()),
             css_cache: RwLock::new(HashMap::new()),

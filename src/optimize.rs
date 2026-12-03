@@ -261,6 +261,10 @@ impl Importer for OptimizedImporter {
         &self.assets
     }
 
+    fn nav_document(&self) -> Option<&str> {
+        self.inner.nav_document()
+    }
+
     fn load_asset(&self, path: &str) -> crate::Result<Vec<u8>> {
         if let Some(data) = self.overrides.get(path) {
             return Ok(data.clone());
