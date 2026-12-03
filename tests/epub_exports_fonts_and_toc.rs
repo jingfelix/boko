@@ -156,13 +156,14 @@ fn epub_export_resolves_azw3_toc_fragments() {
         .read_to_string(&mut ncx)
         .expect("read ncx");
 
-    // Resolved entries get an `#aid-XXXX` fragment populated from the NCX
-    // index. The pre-fix exporter produced bare `partNNNN.html` hrefs with
-    // no fragment, so any non-trivial count here proves resolve_toc ran.
-    let aid_refs = ncx.matches("#aid-").count();
+    // Resolved entries get a fragment (the target element's id, or
+    // `#aid-XXXX` when it only has an aid) populated from the NCX index. The
+    // pre-fix exporter produced bare `partNNNN.html` hrefs with no fragment,
+    // so any non-trivial count here proves resolve_toc ran.
+    let fragment_refs = ncx.matches(".html#").count();
     assert!(
-        aid_refs > 10,
-        "expected resolved #aid- fragments in NCX, got only {aid_refs}; \
+        fragment_refs > 10,
+        "expected resolved fragments in NCX, got only {fragment_refs}; \
          resolve_toc likely didn't run during export. NCX:\n{ncx}",
     );
 }

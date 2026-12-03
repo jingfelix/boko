@@ -5,7 +5,7 @@
 //! - Div elements for content fragments
 //! - NCX index for table of contents
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -16,6 +16,7 @@ use crate::io::{ByteSource, FileSource};
 use crate::mobi::parser::{
     DivElement, SkeletonFile, parse_div_index, parse_ncx_index, parse_skel_index, read_index,
 };
+use crate::mobi::transform::{Anchor, AnchorResolver, PartSpan, Target};
 use crate::mobi::{
     Compression, Encoding, HuffCdicReader, MobiFormat, MobiHeader, NULL_INDEX, PdbInfo, TocNode,
     build_toc_from_ncx, decode_font_record, detect_font_type, detect_image_type,
@@ -61,10 +62,15 @@ pub struct Azw3Importer {
     /// Cached decompressed text (loaded on first chapter request).
     text_cache: OnceLock<Vec<u8>>,
 
-    /// Cached per-chapter (name, raw HTML) parts, assembled once. Without
-    /// this, every `build_chapter` cache miss re-ran `build_parts` over the
-    /// whole book, making a full N-chapter load O(N x book size).
-    parts_cache: OnceLock<Vec<(String, Vec<u8>)>>,
+    /// Cached per-chapter assembled parts, built once. Without this, every
+    /// `build_chapter` cache miss re-ran `build_parts` over the whole book,
+    /// making a full N-chapter load O(N x book size).
+    parts_cache: OnceLock<Vec<AssembledPart>>,
+
+    /// Per part index, the `aid`s that a TOC entry or `kindle:pos:fid` link
+    /// resolves to (see [`Anchor::Aid`]); those elements keep the aid as
+    /// `id="aid-…"` so the link's fragment exists.
+    linked_aids: OnceLock<HashMap<usize, HashSet<String>>>,
 
     /// Serializes the first text extraction: parallel chapter loads would
     /// otherwise each decompress the whole book before the OnceLock settles.
@@ -92,10 +98,21 @@ pub struct Azw3Importer {
 /// Position metadata for a TOC entry (from NCX).
 #[derive(Debug, Clone, Copy)]
 struct TocPosition {
-    /// Byte position in the text stream.
-    byte_pos: u32,
+    /// Byte position in the assembled rawML (see [`AnchorResolver`]).
+    byte_pos: usize,
     /// File number (skeleton file).
-    file_num: u32,
+    file_num: usize,
+}
+
+/// A skeleton file with its fragments spliced back in.
+struct AssembledPart {
+    /// Skeleton file number (`partNNNN.html`).
+    file_number: usize,
+    /// The skeleton's `start_pos`: where this part begins in assembled-rawML
+    /// position space, in which `kindle:pos:fid` targets are expressed.
+    start: usize,
+    /// The assembled markup.
+    html: Vec<u8>,
 }
 
 /// KF8 structure info parsed from indices.
@@ -148,7 +165,7 @@ impl Importer for Azw3Importer {
         }
 
         // Build the requested chapter from the (lazily decompressed) text
-        let content = self.build_chapter(id.0, self.cached_text()?)?;
+        let content = self.build_chapter(id.0)?;
 
         if let Ok(mut cache) = self.chapter_cache.write() {
             cache.insert(id.0, content.clone());
@@ -265,9 +282,25 @@ impl Importer for Azw3Importer {
     }
 
     fn resolve_toc(&self) -> Option<Vec<TocEntry>> {
-        let text = self.cached_text().ok()?;
+        let parts = self.cached_parts().ok()?;
+        let anchors = anchor_resolver(parts);
 
-        // Get HTML flow (flow 0)
+        // Resolve TOC entries using stored positions, into a copy — the
+        // importer's own entries stay untouched (Book caches the result).
+        let mut toc = self.toc.clone();
+        resolve_toc_with_positions(&mut toc, &self.toc_positions, &anchors);
+        Some(toc)
+    }
+}
+
+impl Azw3Importer {
+    /// The assembled parts (flow 0's skeletons with their fragments spliced
+    /// in), built once on first use.
+    fn cached_parts(&self) -> crate::Result<&[AssembledPart]> {
+        if let Some(parts) = self.parts_cache.get() {
+            return Ok(parts);
+        }
+        let text = self.cached_text()?;
         let (html_start, html_end) = self
             .kf8
             .flow_table
@@ -275,24 +308,43 @@ impl Importer for Azw3Importer {
             .copied()
             .unwrap_or((0, text.len()));
         let html_text = flow_slice(text, html_start, html_end);
-
-        // Build file_starts for find_nearest_id_fast
-        let file_starts: Vec<(u32, u32)> = self
-            .kf8
-            .files
-            .iter()
-            .map(|f| (f.start_pos, f.file_number as u32))
-            .collect();
-
-        // Resolve TOC entries using stored positions, into a copy — the
-        // importer's own entries stay untouched (Book caches the result).
-        let mut toc = self.toc.clone();
-        resolve_toc_with_positions(&mut toc, &self.toc_positions, html_text, &file_starts);
-        Some(toc)
+        Ok(self
+            .parts_cache
+            .get_or_init(|| build_parts(html_text, &self.kf8.files, &self.kf8.elems)))
     }
-}
 
-impl Azw3Importer {
+    /// Per part index, the aids some TOC entry or `kindle:pos:fid` link in
+    /// the book resolves to. Collected over the whole book once, because a
+    /// link in one chapter can target an element in any other.
+    fn linked_aids(
+        &self,
+        parts: &[AssembledPart],
+        anchors: &AnchorResolver<'_>,
+    ) -> &HashMap<usize, HashSet<String>> {
+        self.linked_aids.get_or_init(|| {
+            let toc_targets = self
+                .toc_positions
+                .values()
+                .map(|p| (p.file_num, p.byte_pos));
+            let link_targets = parts
+                .iter()
+                .flat_map(|p| transform::pos_fid_targets(&p.html, &self.kf8.elems));
+
+            let mut linked: HashMap<usize, HashSet<String>> = HashMap::new();
+            for (file_number, pos) in toc_targets.chain(link_targets) {
+                if let Target {
+                    part: Some(part),
+                    anchor: Some(Anchor::Aid(aid)),
+                    ..
+                } = anchors.resolve(file_number, pos)
+                {
+                    linked.entry(part).or_default().insert(aid);
+                }
+            }
+            linked
+        })
+    }
+
     /// The decompressed text stream, extracted on first use.
     fn cached_text(&self) -> crate::Result<&Vec<u8>> {
         if let Some(text) = self.text_cache.get() {
@@ -314,29 +366,35 @@ impl Azw3Importer {
 fn resolve_toc_with_positions(
     entries: &mut [TocEntry],
     positions: &HashMap<usize, TocPosition>,
-    html_text: &[u8],
-    file_starts: &[(u32, u32)],
+    anchors: &AnchorResolver<'_>,
 ) {
     for entry in entries {
         // Look up position by the entry's flat NCX index (play_order).
-        if let Some(pos) = entry.play_order.and_then(|po| positions.get(&po)) {
-            // Find nearest ID at this position
-            if let Some(id) = transform::find_nearest_id_fast(
-                html_text,
-                pos.byte_pos as usize,
-                pos.file_num as usize,
-                file_starts,
-            ) {
-                // Update href with fragment
-                if !entry.href.contains('#') {
-                    entry.href = format!("{}#{}", entry.href, id);
-                }
-            }
+        if !entry.href.contains('#')
+            && let Some(pos) = entry.play_order.and_then(|po| positions.get(&po))
+        {
+            entry.href = anchors.resolve(pos.file_num, pos.byte_pos).href();
         }
 
         // Recurse into children
-        resolve_toc_with_positions(&mut entry.children, positions, html_text, file_starts);
+        resolve_toc_with_positions(&mut entry.children, positions, anchors);
     }
+}
+
+/// A resolver for `kindle:pos:fid` targets over the assembled parts.
+fn anchor_resolver(parts: &[AssembledPart]) -> AnchorResolver<'_> {
+    AnchorResolver::new(
+        parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| PartSpan {
+                index,
+                file_number: part.file_number,
+                start: part.start,
+                html: &part.html,
+            })
+            .collect(),
+    )
 }
 
 impl Azw3Importer {
@@ -471,30 +529,24 @@ impl Azw3Importer {
         let mut toc_positions = HashMap::new();
         let toc = {
             let nodes = build_toc_from_ncx(&ncx, |ncx_idx, entry| {
-                // KF8 uses pos_fid (frag_idx, offset) - calculate actual byte position
-                // frag_idx is index into fragment/div table, offset is added to insert_pos
+                // KF8 uses pos_fid (frag_idx, offset): the fragment's
+                // insert_pos plus the offset, in assembled-rawML space.
                 let (file_num, byte_pos) = if let Some((frag_idx, offset)) = entry.pos_fid
-                    && let Some(elem) = elems.get(frag_idx as usize)
+                    && let Some(target) =
+                        transform::pos_fid_position(&elems, frag_idx as usize, offset as usize)
                 {
-                    // Position is elem's insert_pos + offset (like KindleUnpack)
-                    (elem.file_number as usize, elem.insert_pos + offset)
+                    target
                 } else {
                     // Fall back to absolute position
                     let file_num = find_file_for_position(&files, entry.pos)
                         .map(|f| f.file_number)
                         .unwrap_or(0);
-                    (file_num, entry.pos)
+                    (file_num, entry.pos as usize)
                 };
 
                 let chapter_path = format!("part{:04}.html", file_num);
 
-                toc_positions.insert(
-                    ncx_idx,
-                    TocPosition {
-                        byte_pos,
-                        file_num: file_num as u32,
-                    },
-                );
+                toc_positions.insert(ncx_idx, TocPosition { byte_pos, file_num });
 
                 chapter_path
             });
@@ -521,6 +573,7 @@ impl Azw3Importer {
             },
             text_cache: OnceLock::new(),
             parts_cache: OnceLock::new(),
+            linked_aids: OnceLock::new(),
             text_init: Mutex::new(()),
             chapter_cache: RwLock::new(HashMap::new()),
             assets: Vec::new(),
@@ -602,45 +655,28 @@ impl Azw3Importer {
     }
 
     /// Build a specific chapter from cached text.
-    fn build_chapter(&self, chapter_id: u32, text: &[u8]) -> io::Result<Vec<u8>> {
-        // Get HTML content (flow 0)
-        let (html_start, html_end) = self
-            .kf8
-            .flow_table
-            .first()
-            .copied()
-            .unwrap_or((0, text.len()));
-        let html_text = flow_slice(text, html_start, html_end);
-
+    fn build_chapter(&self, chapter_id: u32) -> crate::Result<Vec<u8>> {
         // Assemble all parts once and reuse across chapters.
-        let parts = self
-            .parts_cache
-            .get_or_init(|| build_parts(html_text, &self.kf8.files, &self.kf8.elems));
-
-        let content = parts
-            .get(chapter_id as usize)
-            .map(|(_, content)| content.clone())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Chapter {} not found", chapter_id),
-                )
-            })?;
+        let parts = self.cached_parts()?;
+        let index = chapter_id as usize;
+        let part = parts.get(index).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Chapter {} not found", chapter_id),
+            )
+        })?;
+        let anchors = anchor_resolver(parts);
 
         // Transform kindle: references to standard EPUB-style paths
         // This converts kindle:pos:fid:XXXX:off:YYYY to partNNNN.html#id
-        let file_starts: Vec<(u32, u32)> = self
-            .kf8
-            .files
-            .iter()
-            .map(|f| (f.start_pos, f.file_number as u32))
-            .collect();
+        let transformed = transform::transform_kindle_refs(&part.html, &self.kf8.elems, &anchors);
 
-        let transformed =
-            transform::transform_kindle_refs(&content, &self.kf8.elems, html_text, &file_starts);
-
-        // Strip Amazon-specific attributes (aid, data-Amzn*)
-        let mut cleaned = transform::strip_kindle_attributes_fast(&transformed);
+        // Strip Amazon-specific attributes (aid, data-Amzn*), except that an
+        // aid some link resolves to stays on as that link's `id="aid-…"`.
+        let linked = self.linked_aids(parts, &anchors).get(&index);
+        let mut cleaned = transform::strip_kindle_attributes_keeping(&transformed, |aid| {
+            linked.is_some_and(|set| std::str::from_utf8(aid).is_ok_and(|aid| set.contains(aid)))
+        });
 
         // Fix stray solidi between attributes (`src="x.gif"/ alt=""`, a real
         // AZW3 markup quirk that glues the next attribute into the value
@@ -910,11 +946,7 @@ fn collect_css_embed_urls<'i>(
 }
 
 /// Build chapter parts by combining skeletons with div content.
-fn build_parts(
-    text: &[u8],
-    files: &[SkeletonFile],
-    elems: &[DivElement],
-) -> Vec<(String, Vec<u8>)> {
+fn build_parts(text: &[u8], files: &[SkeletonFile], elems: &[DivElement]) -> Vec<AssembledPart> {
     let mut parts = Vec::new();
     let mut div_ptr = 0;
 
@@ -957,12 +989,19 @@ fn build_parts(
             div_ptr += 1;
         }
 
-        let filename = format!("part{:04}.html", file.file_number);
-        parts.push((filename, skeleton));
+        parts.push(AssembledPart {
+            file_number: file.file_number,
+            start: skel_start,
+            html: skeleton,
+        });
     }
 
     if parts.is_empty() && !text.is_empty() {
-        parts.push(("part0000.html".to_string(), text.to_vec()));
+        parts.push(AssembledPart {
+            file_number: 0,
+            start: 0,
+            html: text.to_vec(),
+        });
     }
 
     parts
